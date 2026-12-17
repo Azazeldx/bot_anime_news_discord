@@ -3,6 +3,7 @@ import io
 import itertools
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -25,7 +26,8 @@ def response(status, body=""):
 
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
-        self.stdout = contextlib.redirect_stdout(io.StringIO())
+        self.output = io.StringIO()
+        self.stdout = contextlib.redirect_stdout(self.output)
         self.stdout.__enter__()
         self.addCleanup(self.stdout.__exit__, None, None, None)
         self.dry = patch.object(main, "DRY_RUN", False)
@@ -52,6 +54,64 @@ class DeliveryTests(unittest.TestCase):
             self.assertFalse(main.send_webhook("https://example.com/webhook", DiscordEmbed(title="News")))
         self.assertEqual(send.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
+
+    def test_distinct_hosts_overlap_same_host_serial_and_one_failure_isolated(self):
+        sites = [{"url": f"https://{name}"} for name in ("a.test/1", "a.test/2", "b.test/1", "a.test/3")]
+        barrier = threading.Barrier(2, timeout=3)
+        order = []
+
+        def fetch(site):
+            if site["url"].endswith("/1"):
+                barrier.wait()
+            if "a.test" in site["url"]:
+                order.append(site)
+            if site == sites[1]:
+                raise RuntimeError("private request details")
+            return [site]
+
+        with patch.object(main, "fetch_items", side_effect=fetch):
+            results = main.fetch_sources([(site, None) for site in sites])
+        self.assertEqual(results, [[sites[0]], [], [sites[2]], [sites[3]]])
+        self.assertEqual(order, [sites[0], sites[1], sites[3]])
+        self.assertNotIn("private request details", self.output.getvalue())
+
+    def test_bad_links_and_images_do_not_stop_valid_articles(self):
+        rows = [dict(title="story", link=link, img="https://[broken")
+                for link in ("", "#", "javascript:void(0)", "https://[oops", "/story")]
+        site = dict(url="https://news.test/feed", parser=lambda _: rows, limit=10, lang="id")
+        with patch.object(main.SESSION, "get", return_value=response(200, "<html></html>")):
+            [item] = main.fetch_items(site)
+        self.assertEqual(item["link"], "https://news.test/story")
+        self.assertEqual(item["img"], "")
+
+    def test_deadline_prevents_new_source_requests(self):
+        with patch.object(main, "fetch_items") as fetch:
+            self.assertEqual(main.fetch_sources([({"url": "https://a.test"}, None)], deadline=0), [[]])
+        fetch.assert_not_called()
+
+    def test_metadata_falls_back_from_invalid_meta_to_json_ld(self):
+        html = ('<meta property="article:published_time" content="invalid">'
+                '<script type="application/ld+json">{"datePublished":"2026-08-01T01:00:00Z"}</script>'
+                '<time datetime="2025-04-30"></time>')
+        with patch.object(main.SESSION, "get", return_value=response(200, html)):
+            item = main.enrich({"link": "https://example.com/story"})
+        self.assertEqual(item["published"].isoformat(), "2026-08-01T01:00:00+00:00")
+
+    def test_social_post_keeps_warning_and_links_within_description_limit(self):
+        item = dict(site={"telegram": "news", "leak": True}, source="News", title="A\n" * 600,
+                    title_id="Judul\n" + "X" * 4000, link="https://t.me/news/1",
+                    x_link="https://x.com/" + "a" * 400)
+        embed = main.build_social_embed(item)
+        self.assertLessEqual(len(embed.description), 4096)
+        self.assertIn("Bocoran", embed.description)
+        self.assertIn(item["x_link"], embed.description)
+
+    def test_failed_batch_is_not_repeated_for_each_item(self):
+        items = [dict(title=str(i), lang="ja") for i in range(4)]
+        with patch.object(main.TRANSLATOR, "translate_many", side_effect=main.TranslationUnavailable("failed")) as many:
+            main.translate_ahead(items)
+            main.translate_ahead(items[1:])
+        many.assert_called_once()
 
     def test_large_retry_after_is_deferred_without_sleep(self):
         with patch.object(main.DiscordWebhook, "api_post_request", return_value=response(429, '{"retry_after": 3600}')), \
@@ -127,6 +187,60 @@ class PipelineTests(unittest.TestCase):
                 patch.object(main, "send_webhook", side_effect=lambda url, *a, **kw: url != "digest"):
             main.main()
         self.assertEqual(history_store.load(self.path)["digest_seen"], [])
+
+    def test_waiting_digest_survives_feed_rotation_and_deduplicates(self):
+        history_store.save(self.path, {"digest_last": main.datetime.now(main.timezone.utc).isoformat()})
+        self.site["parser"] = lambda _: None  # tidak boleh masuk JSON
+        self.items[0].update(published=main.datetime.now(main.timezone.utc), summary="Konteks awal")
+        with patch.object(main.digest, "MIN_ITEMS", 3), patch.object(main, "send_webhook", return_value=True) as send:
+            main.run_digest(history_store.load(self.path), self.items, [])
+            send.assert_not_called()
+            data = history_store.load(self.path)
+            self.assertEqual(len(data["digest_pending"]), 2)
+            self.assertNotIn("site", data["digest_pending"][0])
+            third = dict(self.items[1], title="third", link="https://example.com/third")
+            main.run_digest(data, [self.items[1], third], [])
+        content = send.call_args.kwargs["files"][0][1].decode()
+        self.assertIn("Konteks awal", content)
+        self.assertEqual(content.count("\nLink: "), 3)
+        self.assertEqual(history_store.load(self.path)["digest_pending"], [])
+
+    def test_digest_overflow_and_failure_are_retried_even_with_empty_feed(self):
+        with patch.object(main.digest, "MAX_ITEMS", 1), patch.object(main.digest, "MIN_ITEMS", 1), \
+                patch.object(main, "send_webhook", side_effect=[False, True, True]) as send:
+            main.run_digest(history_store.load(self.path), self.items, [])
+            self.assertEqual(len(history_store.load(self.path)["digest_pending"]), 2)
+            main.run_digest(history_store.load(self.path), [], [])
+            data = history_store.load(self.path)
+            self.assertEqual(len(data["digest_seen"]), 1)
+            self.assertEqual(len(data["digest_pending"]), 1)
+            main.run_digest(data, [], [])
+        self.assertEqual(set(history_store.load(self.path)["digest_seen"]), {i["link"] for i in self.items})
+        self.assertEqual(history_store.load(self.path)["digest_pending"], [])
+        self.assertTrue(all(c.kwargs["files"][0][1].count(b"\nLink: ") == 1 for c in send.call_args_list))
+
+    def test_category_starts_before_later_batches_and_skips_duplicate_and_stale_requests(self):
+        self.items.append(dict(self.items[1]))
+        self.items.insert(0, dict(self.items[0], link="https://example.com/stale",
+                                  published=main.datetime(2001, 1, 1, tzinfo=main.timezone.utc)))
+        events = []
+        with patch.object(main, "BATCH_SIZE", 1), \
+                patch.object(main, "enrich", side_effect=lambda item: events.append(item["title"])), \
+                patch.object(main, "send_webhook", side_effect=lambda *a, **kw: events.append("send") or True):
+            main.main()
+        self.assertEqual(events, ["old", "send", "new", "send"])
+
+    def test_radar_rechecks_age_after_enrichment(self):
+        def enrich(item):
+            item["published"] = main.datetime(2020, 1, 1, tzinfo=main.timezone.utc)
+            return item
+
+        with patch.object(main, "WH_AREAANIME", "radar"), patch.object(main, "enrich", side_effect=enrich), \
+                patch.object(main.curator, "select", return_value=([(self.items[0], {})], [])), \
+                patch.object(main, "send_webhook") as send:
+            main.main()
+        send.assert_not_called()
+        self.assertIn(self.items[0]["link"], history_store.load(self.path)["areaanime_seen"])
 
     def test_digest_waits_for_enough_news_or_interval(self):
         recent = (main.datetime.now(main.timezone.utc) - main.timedelta(minutes=5)).isoformat(timespec="seconds")

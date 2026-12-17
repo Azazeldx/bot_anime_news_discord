@@ -60,6 +60,34 @@ class HeuristicTests(unittest.TestCase):
 
 
 class SelectTests(unittest.TestCase):
+    def test_malformed_and_duplicate_model_picks(self):
+        news = item("Frieren season 3 announced", site={"leak": True})
+        pick = dict(id=0, score=8, reason="reason", topic_key="frieren", tag="tag", headline="headline")
+        data = {"picks": [pick, dict(pick, score=9, topic_key="second"), dict(pick, score=11),
+                          dict(pick, id=False, score=10), dict(pick, x_trend=33, score=10)],
+                "x_watch": 123}
+        with patch.object(curator, "_claude", return_value=data) as model:
+            picks, watch = curator.select([news], [news], [])
+        self.assertTrue(model.call_args.args[0]["kandidat"][0]["bocoran_belum_resmi"])
+        self.assertEqual([info["score"] for _, info in picks], [9])
+        self.assertEqual(watch, [])
+
+    def test_all_invalid_picks_fall_back_but_empty_selection_is_respected(self):
+        news = item("Frieren season 3 announced")
+        with patch.object(curator, "_claude", side_effect=[{"picks": [None]}, {"picks": []}]), \
+                patch.object(curator, "_gemini", return_value=None):
+            picks, _ = curator.select([news], [news], [])
+            self.assertEqual(picks[0][1]["mode"], "heuristik")
+            self.assertEqual(curator.select([news], [news], []), ([], []))
+
+    def test_overflow_remains_eligible_for_next_run(self):
+        news = [item("Frieren season 3 announced"), item("Jujutsu Kaisen season 3 announced")]
+        with patch.object(curator, "MAX_PER_RUN", 1), patch.object(curator, "llm_rank", return_value=(None, None)):
+            picks, _ = curator.select(news, news, [])
+            self.assertEqual(len(picks), 1)
+            self.assertEqual(sum(bool(i.get("_deferred")) for i in news), 1)
+            self.assertFalse(picks[0][0].get("_deferred"))
+
     def setUp(self):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
@@ -138,6 +166,16 @@ class SelectTests(unittest.TestCase):
 
 
 class FeedTests(unittest.TestCase):
+    def test_atom_skips_self_links_invalid_rows_and_audio_enclosures(self):
+        atom = b"""<feed><entry><title>Broken</title><link rel="self" href="https://a.test/feed"/></entry>
+        <entry><title>Story</title><link rel="self" href="https://a.test/atom"/>
+        <link rel="alternate" href="https://a.test/article"/>
+        <enclosure type="audio/mpeg" url="https://a.test/audio.mp3"/>
+        <content>&lt;img src='https://a.test/picture.jpg'&gt;</content></entry></feed>"""
+        [story] = parse_rss(atom, "Atom", 1)
+        self.assertEqual(story["link"], "https://a.test/article")
+        self.assertEqual(story["img"], "https://a.test/picture.jpg")
+
     def test_atom_feed_with_escaped_image(self):
         atom = b"""<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry>
             <title>Frieren Season 3 Announced</title>

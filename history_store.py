@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 # Harus jauh lebih besar dari jumlah link yang terlihat di semua jendela sumber (SOURCE_LIMIT x
@@ -10,6 +11,7 @@ from pathlib import Path
 HISTORY_LIMIT = 6000
 AREAANIME_SEEN_LIMIT = 6000
 DIGEST_SEEN_LIMIT = 6000
+DIGEST_PENDING_LIMIT = 1200
 AREAANIME_POSTS_LIMIT = 200
 # Daftar link: "sent" = terkirim ke channel kategori, "areaanime_seen" = sudah dinilai kurasi,
 # "digest_seen" = sudah masuk file digest.
@@ -36,6 +38,17 @@ def normalize(data):
     result["digest_last"] = data.get("digest_last", "")
     if not isinstance(result["digest_last"], str):
         raise ValueError("Format history digest_last tidak valid")
+    pending = data.get("digest_pending", [])
+    if not isinstance(pending, list):
+        raise ValueError("Format history digest_pending tidak valid")
+    for entry in pending:
+        if (not isinstance(entry, dict)
+                or any(not isinstance(entry.get(k), str) for k in ("link", "title", "source", "lang"))
+                or any(not isinstance(entry.get(k, ""), str) for k in ("summary", "x_link", "published", "channel"))):
+            raise ValueError("Entri digest_pending tidak valid")
+        if entry.get("published") and datetime.fromisoformat(entry["published"]).tzinfo is None:
+            raise ValueError("Tanggal digest_pending harus menyertakan zona waktu")
+    result["digest_pending"] = pending
     return result
 
 
@@ -58,6 +71,9 @@ def merge(left, right):
     posts = {(p["link"], p["ts"]): p for p in left["areaanime_posts"] + right["areaanime_posts"]}
     result["areaanime_posts"] = sorted(posts.values(), key=lambda p: p["ts"])[-AREAANIME_POSTS_LIMIT:]
     result["digest_last"] = max(left["digest_last"], right["digest_last"])  # format ISO sama, urut = urut waktu
+    seen = set(left["digest_seen"]) | set(right["digest_seen"])
+    pending = {p["link"]: p for p in left["digest_pending"] + right["digest_pending"] if p["link"] not in seen}
+    result["digest_pending"] = list(pending.values())[-DIGEST_PENDING_LIMIT:]
     return result
 
 

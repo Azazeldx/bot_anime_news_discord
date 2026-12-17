@@ -11,6 +11,21 @@ import history_store
 
 
 class HistoryTests(unittest.TestCase):
+    def test_pending_digest_merge_never_resurrects_delivered_items(self):
+        def entry(link):
+            return dict(link=link, title=link, source="Test", lang="ja")
+        left = {"digest_pending": [entry("a"), entry("b")], "digest_seen": ["c"]}
+        right = {"digest_pending": [entry("c"), entry("b"), entry("d")], "digest_seen": ["a"]}
+        for first, second in ((left, right), (right, left)):
+            merged = history_store.merge(first, second)
+            self.assertEqual({p["link"] for p in merged["digest_pending"]}, {"b", "d"})
+            self.assertEqual(history_store.merge(merged, merged), merged)
+
+    def test_invalid_pending_digest_fails_safely(self):
+        for value in ("bad", [{}], [None]):
+            with self.assertRaises(ValueError):
+                history_store.normalize({"digest_pending": value})
+
     def test_merge_migrates_legacy_and_preserves_both_runs(self):
         result = history_store.merge(["base", "remote"], {
             "sent": ["base", "local"], "areaanime_seen": ["local"],

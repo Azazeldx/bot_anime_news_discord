@@ -476,14 +476,19 @@ def parse_rss(content, source, limit=SOURCE_LIMIT):
     results = []
     root = parse_xml(content)
     entries = [e for e in root.iter() if e.tag.split('}')[-1] in ('item', 'entry')]
-    for item in entries[:limit]:
+    for item in entries:
+        if len(results) >= limit:
+            break
         fields, img = {}, ""
         for child in item:
             tag = child.tag.split('}')[-1]  # buang namespace (media:, content:, dc:)
             if child.get('url') and tag in ('thumbnail', 'content', 'enclosure'):
-                img = img or child.get('url')
+                if not child.get('type') or child.get('type').startswith('image/'):
+                    img = img or child.get('url')
             elif tag == 'link' and child.get('href'):  # Atom
-                fields.setdefault('link', child.get('href'))
+                if child.get('rel', 'alternate') == 'alternate' and child.get('type', 'text/html') in (
+                        'text/html', 'application/xhtml+xml'):
+                    fields.setdefault('link', child.get('href').strip())
             elif tag == 'image' and child.text:
                 img = img or child.text.strip()
             elif child.text:
@@ -492,7 +497,7 @@ def parse_rss(content, source, limit=SOURCE_LIMIT):
         if not fields.get('title') or not fields.get('link'): continue
         if not img:
             html = fields.get('encoded', '') + fields.get('description', '') + fields.get('content', '')
-            match = re.search(r'<img[^>]+src="([^"]+)"', html)
+            match = re.search(r"""<img\b[^>]*?\s+src\s*=\s*["']([^"']+)["']""", html, re.I)
             img = unescape(match.group(1)) if match else ""
 
         results.append({

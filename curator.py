@@ -17,6 +17,7 @@ import re
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
 import requests
 
@@ -177,24 +178,34 @@ def _norm(text):
     return unicodedata.normalize("NFKC", text or "").lower()
 
 
+@lru_cache(maxsize=1024)
+def _keyword_pattern(kw):
+    end = r"(?![a-z0-9])" if kw[-1].isalnum() else ""
+    return re.compile(r"(?<![a-z0-9])" + re.escape(kw) + end)
+
+
 def _has(text, keyword):
     """Substring untuk teks Jepang; untuk kata latin wajib utuh per kata ("ends" tidak cocok dengan "friends")."""
     kw = _norm(keyword)
+    if not kw or kw not in text:
+        return False
     if not kw.isascii():
-        return kw in text
-    end = r"(?![a-z0-9])" if kw[-1].isalnum() else ""
-    return re.search(r"(?<![a-z0-9])" + re.escape(kw) + end, text) is not None
+        return True
+    return _keyword_pattern(kw).search(text) is not None
 
 
+@lru_cache(maxsize=2048)
 def _franchises(text):
     t = _norm(text)
-    return [name for name, aliases in FRANCHISES if any(_has(t, a) for a in aliases)]
+    return tuple(name for name, aliases in FRANCHISES if any(_has(t, a) for a in aliases))
 
 
+@lru_cache(maxsize=4096)
 def _events(text):
     """Label kejadian yang cocok, urut dari bobot tertinggi: [(bobot, label), ...]"""
     t = _norm(text)
-    return sorted(((w, label) for w, label, words in EVENT_SIGNALS if any(_has(t, k) for k in words)), reverse=True)
+    hits = ((w, label) for w, label, words in EVENT_SIGNALS if any(_has(t, k) for k in words))
+    return tuple(sorted(hits, reverse=True))
 
 
 def topic_keys(item):
@@ -225,8 +236,11 @@ def _trend_term(trend):
 
 def x_matches(item, trends):
     """Trending X yang cocok dengan berita ini (nama di judul, atau trend memuat alias franchise-nya)."""
+    if not trends:
+        return []
     title = _norm(item["title"])
-    aliases = [a for name, al in FRANCHISES if name in _franchises(item["title"]) for a in al if len(a) >= 3]
+    franchises = _franchises(item["title"])
+    aliases = [a for name, al in FRANCHISES if name in franchises for a in al if len(a) >= 3]
     hits = []
     for trend in trends:
         term = _trend_term(trend)
@@ -234,7 +248,9 @@ def x_matches(item, trends):
             continue
         if _has(title, term) or any(_has(term, a) for a in aliases):
             hits.append(trend)
-    return hits[:3]
+            if len(hits) == 3:  # fetch() sudah mengurutkan berdasarkan peringkat
+                break
+    return hits
 
 
 def heuristic_score(item, coverage, x_hits=()):
@@ -287,7 +303,7 @@ def _primary_key(item):
     if franchises:
         events = _events(item["title"])
         return _norm(franchises[0]) + (f"|{events[0][1]}" if events else "")
-    keys = sorted(topic_keys(item), key=len)
+    keys = sorted(topic_keys(item), key=lambda key: (len(key), key))
     return keys[0] if keys else _norm(item["title"])[:40]
 
 
@@ -511,9 +527,11 @@ def _gemini(payload):
 
 
 def _valid_pick(pick, n_candidates):
-    return (isinstance(pick, dict) and isinstance(pick.get("id"), int) and 0 <= pick["id"] < n_candidates
-            and isinstance(pick.get("score"), (int, float))
-            and all(isinstance(pick.get(k), str) for k in ("reason", "topic_key", "tag", "headline")))
+    return (isinstance(pick, dict) and type(pick.get("id")) is int and 0 <= pick["id"] < n_candidates
+            and type(pick.get("score")) in (int, float) and 0 <= pick["score"] <= 10
+            and isinstance(pick.get("x_trend") or "", str)
+            and all(isinstance(pick.get(k), str) and pick[k].strip()
+                    for k in ("reason", "topic_key", "tag", "headline")))
 
 
 def llm_rank(candidates, recent_topics, trends):
@@ -528,6 +546,7 @@ def llm_rank(candidates, recent_topics, trends):
                 "lang": c["lang"],
                 "title": c["title"],
                 "summary": c.get("summary", "")[:300],
+                "bocoran_belum_resmi": bool((c.get("site") or {}).get("leak")),
                 "coverage": c["_coverage"],
                 "x_trend": [t["term"] for t in c["_x"]],
             }
@@ -538,7 +557,10 @@ def llm_rank(candidates, recent_topics, trends):
         data = call(payload)
         if isinstance(data, dict) and isinstance(data.get("picks"), list):
             picks = [p for p in data["picks"] if _valid_pick(p, len(candidates))]
-            watch = [w for w in data.get("x_watch") or [] if isinstance(w, dict)
+            if data["picks"] and not picks:
+                continue  # seluruh pilihan rusak, coba penyedia berikutnya atau heuristik
+            raw_watch = data.get("x_watch")
+            watch = [w for w in (raw_watch if isinstance(raw_watch, list) else []) if isinstance(w, dict)
                      and all(isinstance(w.get(k), str) for k in ("term", "tag", "reason"))]
             print(f"    [Areaanime] {mode} menilai {len(candidates)} kandidat: {len(picks)} lolos skor >= 6, "
                   f"{len(watch)} trending X tanpa berita")
@@ -546,6 +568,11 @@ def llm_rank(candidates, recent_topics, trends):
         if data is not None:
             print(f"    [Areaanime] Format output {mode} tidak sesuai")
     return None, None
+
+
+def is_recent(item, now=None):
+    return (not item.get("published") or
+            item["published"] >= (now or datetime.now(timezone.utc)) - timedelta(hours=MAX_AGE_HOURS))
 
 
 def select(candidates, all_items, recent_posts, trends=()):
@@ -561,13 +588,13 @@ def select(candidates, all_items, recent_posts, trends=()):
     """
     trends = list(trends)
     now = datetime.now(timezone.utc)
-    max_age = now - timedelta(hours=MAX_AGE_HOURS)
-    candidates = [c for c in candidates if not c.get("published") or c["published"] >= max_age]
+    candidates = [c for c in candidates if is_recent(c, now)]
     if not candidates:
         return [], []
 
-    coverage = coverage_map(all_items)
+    coverage = coverage_map(c for c in all_items if is_recent(c, now))
     for c in candidates:
+        c.pop("_deferred", None)
         c["_x"] = x_matches(c, trends)
         c["_score"], c["_reason"], c["_coverage"] = heuristic_score(c, coverage, c["_x"])
     candidates = sorted(candidates, key=lambda c: c["_score"], reverse=True)
@@ -575,22 +602,25 @@ def select(candidates, all_items, recent_posts, trends=()):
     # Topik yang sama tidak diposting ulang dalam RECENT_HOURS jam terakhir
     cutoff = now - timedelta(hours=RECENT_HOURS)
     recent_posts = [p for p in recent_posts if datetime.fromisoformat(p["ts"]) >= cutoff]
-    recent_keys = {p["key"] for p in recent_posts}
+    recent_keys = {_norm(p["key"]).strip() for p in recent_posts}
     trend_by_term = {_trend_term(t): t for t in reversed(trends)}  # peringkat terbaik menang
     picks, watch = [], []
 
     llm_candidates = candidates[:MAX_CANDIDATES_LLM]
     data, mode = llm_rank(llm_candidates, [p["title"] for p in recent_posts[-30:]], trends)
     if data is not None:
+        picked_ids = set()
         for p in sorted(data["picks"], key=lambda p: p["score"], reverse=True):
-            if p["score"] < MIN_SCORE or p["topic_key"] in recent_keys:
+            key = _norm(p["topic_key"]).strip()
+            if p["id"] in picked_ids or p["score"] < MIN_SCORE or key in recent_keys:
                 continue
-            recent_keys.add(p["topic_key"])
+            picked_ids.add(p["id"])
+            recent_keys.add(key)
             item = llm_candidates[p["id"]]
             x_trend = trend_by_term.get(_norm(p.get("x_trend")).lstrip("#"))
             picks.append((item, {
                 "score": p["score"], "reason": p["reason"], "tag": p["tag"].upper(),
-                "headline": p["headline"], "key": p["topic_key"], "mode": mode,
+                "headline": p["headline"], "key": key, "mode": mode,
                 "x": [x_trend] if x_trend else item["_x"],
             }))
         titles = [_norm(i["title"]) for i in all_items]
@@ -613,4 +643,6 @@ def select(candidates, all_items, recent_posts, trends=()):
                 "headline": None, "key": key, "mode": "heuristik", "x": c["_x"],
             }))
 
+    for item, _ in picks[MAX_PER_RUN:]:
+        item["_deferred"] = True
     return picks[:MAX_PER_RUN], watch

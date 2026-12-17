@@ -46,6 +46,27 @@ def _when(published):
     return published.astimezone(WIB).strftime("%Y-%m-%d %H:%M WIB") if published else "tanggal tidak diketahui"
 
 
+def snapshot(item):
+    """Simpan hanya data berita yang dipakai digest, tanpa konfigurasi sumber."""
+    site = item.get("site") or {}
+    return {
+        "link": item["link"], "source": item["source"], "lang": item["lang"],
+        "title": _flat(item["title"], TEXT_LIMIT), "summary": _flat(item.get("summary"), SUMMARY_LIMIT),
+        "channel": site.get("channel") or "RADAR", "leak": bool(site.get("leak")),
+        "published": item["published"].isoformat() if item.get("published") else "",
+        "x_link": item.get("x_link") or "", "has_image": bool(item.get("img")),
+    }
+
+
+def restore(entry):
+    """Berita yang sudah keluar dari feed tetap bisa dinilai tanpa membuka URL dari history."""
+    return {
+        **entry, "site": {"channel": entry.get("channel"), "leak": entry.get("leak")},
+        "published": datetime.fromisoformat(entry["published"]) if entry.get("published") else None,
+        "img": entry.get("has_image", False), "_enriched": True,
+    }
+
+
 def rank(items, all_items, trends):
     """[(item, skor, liputan, trend)] urut skor awal tertinggi, lalu yang paling baru."""
     coverage = curator.coverage_map(all_items)
@@ -80,7 +101,8 @@ def _entry(number, item, score, covered, hits):
 def build(ranked, trends, recent_titles, now=None):
     """Teks digest lengkap (Markdown sederhana) dari hasil rank()."""
     now = now or datetime.now(timezone.utc)
-    shown, hidden = ranked[:MAX_ITEMS], len(ranked) - MAX_ITEMS
+    limit = max(1, MAX_ITEMS)
+    shown, hidden = ranked[:limit], len(ranked) - limit
     sources = len({item["source"] for item, *_ in ranked})
     parts = [
         f"# Digest Berita Areaanime · {_when(now)}",

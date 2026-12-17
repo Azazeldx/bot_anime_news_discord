@@ -3,12 +3,14 @@ import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote, urljoin
+from threading import local
+from urllib.parse import quote, urljoin, urlsplit
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, SoupStrainer
 from discord_webhook import DiscordEmbed, DiscordWebhook
 from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
@@ -57,6 +59,23 @@ def make_session():
 
 SESSION = make_session()
 TRANSLATOR = GeminiTranslator()
+HTTP_WORKERS = 8
+_worker = local()
+
+
+@contextmanager
+def http_pool():
+    """Pisahkan cookie dan koneksi tiap worker, tutup setelah semua pekerjaan selesai."""
+    with ExitStack() as sessions:
+        def init():
+            _worker.session = sessions.enter_context(make_session())
+
+        with ThreadPoolExecutor(HTTP_WORKERS, initializer=init) as pool:
+            yield pool
+
+
+def expired(deadline):
+    return deadline is not None and time.monotonic() >= deadline
 
 
 # --- FUNGSI HELPER ---
@@ -103,9 +122,11 @@ def translate_ahead(items):
     """Terjemahkan BATCH_SIZE berita berikutnya dalam satu request (jauh lebih cepat & hemat kuota
     daripada satu request per berita). Gagal = dibiarkan; translate_item mencoba satu per satu."""
     todo = [item for item in items if item['lang'] != 'id' and 'title_id' not in item
-            and not item.get('_translation_error')][:BATCH_SIZE]
+            and not item.get('_translation_error') and not item.get('_batch_attempted')][:BATCH_SIZE]
     if len(todo) < 2:
         return
+    for item in todo:
+        item['_batch_attempted'] = True
     try:
         results = TRANSLATOR.translate_many([(*translation_input(item), item['lang']) for item in todo])
     except TranslationUnavailable as error:
@@ -131,19 +152,20 @@ def favicon(url):
 
 
 def fetch_items(site):
+    session = getattr(_worker, 'session', SESSION)
     if 'x' in site or 'telegram' in site or 'bsky' in site:
         if 'x' in site:
-            items = x_accounts.fetch(SESSION, site, parse_rss)
+            items = x_accounts.fetch(session, site, parse_rss)
         elif 'telegram' in site:
-            items = telegram_channels.fetch(SESSION, site)
+            items = telegram_channels.fetch(session, site)
         else:
-            items = bluesky.fetch(SESSION, site)
+            items = bluesky.fetch(session, site)
         for item in items:
             # Postingan sudah membawa teks & gambar; halaman x.com / t.me tidak bisa di-scrape.
             item.update(lang=site['lang'], site=site, _enriched=True)
         return items
 
-    response = SESSION.get(site['url'], timeout=20)
+    response = session.get(site['url'], timeout=20)
     response.raise_for_status()
     if 'rss' in site:
         items = parse_rss(response.content, site['rss'], site['limit'])
@@ -151,13 +173,57 @@ def fetch_items(site):
         response.encoding = response.apparent_encoding
         items = site['parser'](BeautifulSoup(response.text, 'html.parser'))[:site['limit']]
 
+    valid = []
     for item in items:
-        item['link'] = urljoin(site['url'], item['link'] or "")
+        link = (item.get('link') or '').strip()
+        if not link or link.startswith('#') or not (item.get('title') or '').strip():
+            continue
+        try:
+            item['link'] = urljoin(site['url'], link)
+            parsed = urlsplit(item['link'])
+            if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None:
+                continue
+        except ValueError:
+            continue
         img = item.get('img') or ""
-        item['img'] = urljoin(site['url'], img) if img and not img.startswith('data:') else ""
+        try:
+            item['img'] = urljoin(site['url'], img) if img and not img.startswith('data:') else ""
+        except ValueError:
+            item['img'] = ""
         item['lang'] = site['lang']
         item['site'] = site
-    return [i for i in items if i['link'].startswith('http')]
+        valid.append(item)
+    return valid
+
+
+def fetch_sources(targets, deadline=None):
+    """Lakukan paralel antar-host, tetap serial per host (termasuk seluruh akun X)."""
+    groups = {}
+    results = [[] for _ in targets]
+    for index, (site, _) in enumerate(targets):
+        try:
+            host = urlsplit(site['url']).hostname
+        except ValueError:
+            print(f"    Sumber #{index + 1}: URL tidak valid")
+            continue
+        groups.setdefault(host, []).append((index, site))
+
+    def fetch_group(group):
+        for index, site in group:
+            if expired(deadline):
+                return
+            label = site.get('rss') or urlsplit(site['url']).hostname
+            try:
+                results[index] = fetch_items(site) or []
+                if not results[index]:
+                    print(f"    {label}: tidak ada berita (cek selector?)")
+            except Exception as error:
+                # URL sumber dan pesan HTTP bisa berisi parameter akses bridge.
+                print(f"    {label}: {type(error).__name__}")
+
+    with http_pool() as pool:
+        list(pool.map(fetch_group, sorted(groups.values(), key=len, reverse=True)))
+    return results
 
 
 def enrich(item):
@@ -166,10 +232,11 @@ def enrich(item):
         return item
     item['_enriched'] = True
     try:
-        response = SESSION.get(item['link'], timeout=12)
+        response = getattr(_worker, 'session', SESSION).get(item['link'], timeout=12)
         response.raise_for_status()
         response.encoding = response.apparent_encoding
-        soup = BeautifulSoup(response.text, 'html.parser')
+        html = response.text
+        soup = BeautifulSoup(html, 'html.parser', parse_only=SoupStrainer(['meta', 'time']))
 
         def meta(*names):
             for name in names:
@@ -186,12 +253,12 @@ def enrich(item):
             item['summary'] = meta('og:description', 'description', 'twitter:description')
         if not item.get('published'):
             # Urutan: meta artikel, JSON-LD, lalu <time datetime> pertama (blog Livedoor, Oricon).
-            json_ld = re.search(r'"datePublished"\s*:\s*"([^"]+)"', response.text)
+            json_ld = re.search(r'"datePublished"\s*:\s*"([^"]+)"', html)
             time_tag = soup.find('time', attrs={'datetime': True})
-            item['published'] = parse_date(
-                meta('article:published_time', 'datePublished', 'pubdate', 'aja:published_date')
-                or (json_ld.group(1) if json_ld else None)
-                or (time_tag['datetime'] if time_tag else None))
+            item['published'] = (
+                parse_date(meta('article:published_time', 'datePublished', 'pubdate', 'aja:published_date'))
+                or (parse_date(json_ld.group(1)) if json_ld else None)
+                or (parse_date(time_tag['datetime']) if time_tag else None))
     except Exception as e:
         print(f"    (meta artikel tidak terbaca: {type(e).__name__})")
     return item
@@ -262,33 +329,67 @@ def build_digest_embed(ranked, filename):
     return embed
 
 
-def run_digest(history, all_items, trends):
-    """Kirim satu file berisi berita baru sejak digest sebelumnya (lihat digest.py), setelah
-    terkumpul digest.MIN_ITEMS berita atau digest.INTERVAL_HOURS jam sejak digest terakhir."""
+def enrich_many(items, pool, deadline):
+    def process(item):
+        if not expired(deadline):
+            enrich(item)
+
+    todo = (item for item in items if not item.get('_enriched') and not is_stale(item))
+    list(pool.map(process, todo))
+
+
+def run_digest(history, all_items, trends, deadline=None):
+    """Gabungkan antrean lintas run dengan berita saat ini, lalu kirim satu file."""
     print("--> Digest untuk ChatGPT/Claude")
     now = datetime.now(timezone.utc)
     last = history["digest_last"]
     due = not last or now - datetime.fromisoformat(last) >= timedelta(hours=digest.INTERVAL_HOURS)
-    seen, links, fresh = set(history["digest_seen"]), set(), []
+    seen = set(history["digest_seen"])
+    by_link = {entry["link"]: digest.restore(entry) for entry in history["digest_pending"]
+               if entry["link"] not in seen}
+    current = {}
     for item in all_items:
-        if item['link'] not in seen and item['link'] not in links:
-            links.add(item['link'])
-            fresh.append(item)
-    waiting = (f"    {{}} berita baru terkumpul; digest dikirim setelah {digest.MIN_ITEMS} berita "
-               f"atau {digest.INTERVAL_HOURS:g} jam sejak digest terakhir.")
-    if not fresh or (not due and len(fresh) < digest.MIN_ITEMS):  # cek murah sebelum enrich
-        print(waiting.format(len(fresh)))
+        if item['link'] not in seen:
+            current.setdefault(item['link'], item)
+    for link, item in current.items():
+        if link in by_link:
+            for field in ("summary", "published"):
+                if not item.get(field) and by_link[link].get(field):
+                    item[field] = by_link[link][field]
+        by_link[link] = item
+
+    def checkpoint():
+        pending = [digest.snapshot(item) for item in by_link.values()]
+        if len(pending) > history_store.DIGEST_PENDING_LIMIT:
+            print("    Antrean digest penuh, hanya berita terakhir yang disimpan.")
+        history["digest_pending"] = pending[-history_store.DIGEST_PENDING_LIMIT:]
+        if not DRY_RUN:
+            save_history(history)
+
+    def drop_stale():
+        stale = [link for link, item in by_link.items() if is_stale(item)]
+        history["digest_seen"].extend(stale)
+        for link in stale:
+            del by_link[link]
+
+    def ready():
+        return bool(by_link) and (due or len(by_link) >= digest.MIN_ITEMS) and not expired(deadline)
+
+    drop_stale()
+    if ready():
+        with http_pool() as pool:
+            enrich_many(by_link.values(), pool, deadline)
+        drop_stale()
+    if not ready():
+        print(f"    {len(by_link)} berita menunggu digest.")
+        checkpoint()
         return
-    # shortcut: berita yang menunggu tidak disimpan; yang keburu keluar dari jendela sumber
-    # (SOURCE_LIMIT) sebelum digest terkirim hilang. Simpan item ke history kalau run jadi sering.
-    # Ringkasan & tanggal terbit dari meta artikel: konteks untuk AI dan penyaring berita lama.
-    # Hasilnya juga dipakai ulang saat kiriman kategori (enrich hanya sekali per berita).
-    with ThreadPoolExecutor(8) as pool:
-        list(pool.map(enrich, fresh))
-    ranked = digest.rank([item for item in fresh if not is_stale(item)], all_items, trends)
-    if not due and len(ranked) < digest.MIN_ITEMS:
-        print(waiting.format(len(ranked)))
-        return
+
+    # Simpan sebelum pengiriman agar antrean selamat jika proses terputus.
+    checkpoint()
+    context = [item for item in all_items if not is_stale(item)]
+    context.extend(item for link, item in by_link.items() if link not in current)
+    ranked = digest.rank(by_link.values(), context, trends)[:max(1, digest.MAX_ITEMS)]
     if ranked:
         cutoff = now - timedelta(hours=curator.RECENT_HOURS)
         recent = [p['title'] for p in history["areaanime_posts"] if datetime.fromisoformat(p['ts']) >= cutoff]
@@ -298,13 +399,16 @@ def run_digest(history, all_items, trends):
         if DRY_RUN:
             Path(DIGEST_PREVIEW).write_text(text, encoding="utf-8")
             print(f"    [DRY-RUN] isi digest disimpan ke {DIGEST_PREVIEW}")
+        if expired(deadline):
+            return
         if not send_webhook(WH_DIGEST, build_digest_embed(ranked, filename), username="Digest Berita",
                             files=[(filename, text.encode("utf-8"))]):
             return  # coba lagi run berikutnya dengan berita yang sama
         history["digest_last"] = now.isoformat(timespec="seconds")
-    history["digest_seen"].extend(item['link'] for item in fresh)
-    if not DRY_RUN:
-        save_history(history)
+    for item, *_ in ranked:
+        history["digest_seen"].append(item["link"])
+        del by_link[item["link"]]
+    checkpoint()
 
 
 # --- TAMPILAN EMBED ---
@@ -336,14 +440,19 @@ def build_social_embed(item):
     parts = []
     if site.get('leak'):
         parts.append("⚠️ *Bocoran (leak): belum tentu resmi dan bisa berisi spoiler.*")
-    if rest.strip():
-        parts.append(clip(rest.strip(), 3000))
-    if text != original:
-        parts.append("> 📝 " + clip(original, 700).replace("\n", "\n> "))
     links = [f"👉 **[Lihat postingan di {label}]({item['link']})**"]
     if item.get('x_link'):
         links.append(f"🐦 [Postingan X]({item['x_link']})")
-    parts.append(" · ".join(links))
+    link_line = " · ".join(links)
+    # Sisakan ruang untuk tautan dan peringatan, termasuk saat kutipan punya banyak baris.
+    budget = 4096 - len(link_line) - sum(len(p) + 2 for p in parts)
+    if rest.strip() and budget > 2:
+        parts.append(clip(rest, min(3000, budget - 2)))
+        budget -= len(parts[-1]) + 2
+    if text != original and budget > 12:
+        parts.append(clip("> 📝 " + original.replace("\n", "\n> "), min(700, budget - 2)))
+    if len(link_line) <= 4096 - sum(len(p) + 2 for p in parts):
+        parts.append(link_line)
 
     embed = DiscordEmbed(
         title=clip(f"{site.get('emoji', '🐦')} {first or handle}", 256),
@@ -351,7 +460,7 @@ def build_social_embed(item):
         color=site.get('color', '1d9bf0'),
         url=item['link'],
     )
-    embed.set_author(name=f"{item.get('author_name') or handle} ({handle})", url=site.get('home'),
+    embed.set_author(name=clip(f"{item.get('author_name') or handle} ({handle})", 256), url=site.get('home'),
                      icon_url=item.get('author_avatar') or favicon(platform_home))
     embed.set_footer(text=f"{footer} • Bot Berita", icon_url=favicon(platform_home))
     if item.get('published'):
@@ -405,8 +514,10 @@ def build_areaanime_embed(item, info):
     score = info['score']
 
     lines = []
+    if (item.get('site') or {}).get('leak'):
+        lines.append("⚠️ **Bocoran belum resmi.** Tunggu konfirmasi sebelum memublikasikan.")
     if info.get('headline'):
-        lines.append(f"**✍️ Saran judul feed**\n`{info['tag']}`\n> {highlight(info['headline'])}")
+        lines.append(f"**✍️ Saran judul feed**\n`{clip(info['tag'], 80)}`\n> {clip(highlight(info['headline']), 600)}")
     if summary:
         lines.append(f"**📰 Ringkasan**\n{clip(summary, 600)}")
     if title_id != item['title']:
@@ -469,6 +580,39 @@ def mark_sent(history, sent, link):
         save_history(history)
 
 
+def deliver_categories(queue, history, sent, pool, deadline):
+    """Batasi pekerjaan di muka agar kiriman pertama tidak menunggu seluruh antrean."""
+    for start in range(0, len(queue), BATCH_SIZE):
+        if expired(deadline):
+            print("Batas waktu tercapai, sisa berita ditunda.")
+            return
+        batch = queue[start:start + BATCH_SIZE]
+        enrich_many((item for _, item in batch), pool, deadline)
+        if expired(deadline):
+            return
+        translate_ahead([item for _, item in batch if not is_stale(item)])
+        for webhook_url, item in batch:
+            if expired(deadline):
+                return
+            if is_stale(item):
+                # Tidak ada kiriman eksternal, simpan bersama checkpoint berikutnya.
+                sent.add(item['link'])
+                history["sent"].append(item['link'])
+                continue
+            print(f"    [NEW] {item['source']}: {item['title'][:40]}...")
+            try:
+                embed = build_news_embed(item)
+            except TranslationUnavailable as error:
+                print(f"    Berita ditunda: {error}")
+                continue
+            if expired(deadline):
+                return
+            if send_webhook(webhook_url, embed, extra_images=gallery(item)):
+                mark_sent(history, sent, item['link'])
+            if not DRY_RUN:
+                time.sleep(1.5)
+
+
 def main():
     print("Memulai pengecekan multi-website..." + (" (DRY-RUN)" if DRY_RUN else ""))
     deadline = time.monotonic() + RUN_TIME_LIMIT_MINUTES * 60 if RUN_TIME_LIMIT_MINUTES > 0 else None
@@ -480,32 +624,30 @@ def main():
     category_batches = []
 
     # 1. Ambil semua sumber dahulu, supaya Areaanime tidak menunggu seluruh kiriman kategori.
+    active = []
     for site in TARGETS:
         # Sumber radar (channel None) hanya dipakai kurasi Areaanime & digest
         webhook_url = os.getenv(f"DISCORD_WEBHOOK_{site['channel']}") if site['channel'] else None
         if not webhook_url and not (WH_AREAANIME or WH_DIGEST):
-            print(f"Skipping {site['url']} (Webhook not set)")
             continue
+        active.append((site, webhook_url))
 
-        print(f"--> Mengecek: {site['url']}")
-        try:
-            items = fetch_items(site)
-        except Exception as e:
-            print(f"    Error di {site['url']}: {e}")
-            continue
-        if not items:
-            print("    Tidak ada berita ditemukan (Cek selector?)")
+    started = time.perf_counter()
+    results = fetch_sources(active, deadline)
+    print(f"    {sum(bool(batch) for batch in results)}/{len(active)} sumber berisi berita "
+          f"dalam {time.perf_counter() - started:.1f} detik")
+    for (site, webhook_url), items in zip(active, results):
         all_items.extend(items)
         if webhook_url:
             category_batches.append((webhook_url, items, bool(site.get('leak'))))
 
     trends = []
-    if WH_AREAANIME or WH_DIGEST:
+    if (WH_AREAANIME or WH_DIGEST) and not expired(deadline):
         trends = x_trends.fetch(SESSION)
         print(f"    {len(trends)} topik trending X terbaca")
 
     # 2. Kurasi berita berpotensi viral untuk channel Areaanime
-    if WH_AREAANIME:
+    if WH_AREAANIME and not expired(deadline):
         print("--> Kurasi Areaanime")
         seen = set(history["areaanime_seen"])
         candidates, links = [], set()
@@ -520,61 +662,57 @@ def main():
         # Kandidat yang tidak dipilih sudah selesai dinilai. Pilihan tetap bisa dicoba ulang
         # jika pengiriman gagal atau proses berhenti sebelum sempat mengirimnya.
         selected = {item['link'] for item, _ in picks}
-        history["areaanime_seen"].extend(c['link'] for c in candidates if c['link'] not in selected)
+        history["areaanime_seen"].extend(c['link'] for c in candidates
+                                         if c['link'] not in selected and not c.get('_deferred'))
         if not DRY_RUN:
             save_history(history)
         for item, info in picks:
+            if expired(deadline):
+                break
+            enrich(item)
+            if not curator.is_recent(item):
+                history["areaanime_seen"].append(item['link'])
+                continue
+            if expired(deadline):
+                break
             print(f"    [AREAANIME {info['score']:g}/10] {item['source']}: {item['title'][:40]}...")
             try:
-                embed = build_areaanime_embed(enrich(item), info)
+                embed = build_areaanime_embed(item, info)
             except TranslationUnavailable as error:
                 print(f"    Areaanime ditunda: {error}")
                 continue
+            if expired(deadline):
+                break
             if send_webhook(WH_AREAANIME, embed, username="Areaanime Radar", extra_images=gallery(item)):
                 history["areaanime_seen"].append(item['link'])
                 record_area_post(history, item['link'], info['key'], item['title'])
-            time.sleep(1.5)
+            if not DRY_RUN:
+                time.sleep(1.5)
 
-        if watch:
+        if watch and not expired(deadline):
             print(f"    [AREAANIME X] {', '.join(w['term'] for w in watch)}")
             if send_webhook(WH_AREAANIME, build_x_watch_embed(watch), username="Areaanime Radar"):
                 for w in watch:
                     record_area_post(history, x_search(w['term']), w['key'], w['term'])
-            time.sleep(1.5)
+            if not DRY_RUN:
+                time.sleep(1.5)
 
     # 2b. File digest untuk ChatGPT/Claude: semua berita baru beserta konteksnya
     if WH_DIGEST:
-        run_digest(history, all_items, trends)
+        run_digest(history, all_items, trends, deadline)
 
     # 3. Kirim kategori dari yang paling lama, simpan segera setelah setiap kiriman berhasil.
     #    Bocoran paling cepat basi, jadi channel LEAKS dikirim lebih dulu.
     category_batches.sort(key=lambda batch: not batch[2])
-    queue = [(url, item) for url, items, _ in category_batches for item in reversed(items) if item['link'] not in sent]
-    with ThreadPoolExecutor(8) as pool:  # meta artikel diambil paralel, bukan satu per satu saat kirim
-        list(pool.map(enrich, [item for _, item in queue]))
-    for position, (webhook_url, item) in enumerate(queue):
-        if item['link'] in sent:
-            continue
-        if deadline and time.monotonic() > deadline:
-            # Berhenti rapi sebelum timeout GitHub Actions; sisanya dicoba lagi pada run berikutnya.
-            print(f"Batas waktu run ({RUN_TIME_LIMIT_MINUTES:g} menit) tercapai; sisa berita dikirim run berikutnya.")
-            break
-        if is_stale(item):
-            # Berita lama yang baru masuk jendela sumber: tandai saja, jangan kirim.
-            print(f"    [LAMA] {item['source']}: {item['title'][:40]}... (terbit {item['published']:%Y-%m-%d})")
-            mark_sent(history, sent, item['link'])
-            continue
-        translate_ahead([next_item for _, next_item in queue[position:position + 3 * BATCH_SIZE]
-                         if next_item['link'] not in sent and not is_stale(next_item)])
-        print(f"    [NEW] {item['source']}: {item['title'][:40]}...")
-        try:
-            embed = build_news_embed(item)
-        except TranslationUnavailable as error:
-            print(f"    Berita ditunda: {error}")
-            continue
-        if send_webhook(webhook_url, embed, extra_images=gallery(item)):
-            mark_sent(history, sent, item['link'])
-        time.sleep(1.5)
+    queue = []
+    queued = set(sent)
+    for url, items, _ in category_batches:
+        for item in reversed(items):
+            if item['link'] not in queued:
+                queued.add(item['link'])
+                queue.append((url, item))
+    with http_pool() as pool:
+        deliver_categories(queue, history, sent, pool, deadline)
 
     if DRY_RUN:
         print("DRY-RUN: history tidak disimpan.")

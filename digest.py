@@ -22,7 +22,7 @@ WIB = timezone(timedelta(hours=7))
 TASK = """## Tugas untukmu
 Kamu adalah editor konten untuk akun Instagram @Areaanime.id: media jejepangan untuk audiens Indonesia (anime, manga, light novel, game Jepang, VTuber, J-pop/K-pop yang nyambung ke anime, film Jepang). File ini berisi berita terbaru yang dikumpulkan bot dari media Jepang, Inggris, Indonesia, Spanyol, serta postingan X/Telegram/Bluesky.
 
-1. Baca SEMUA berita di bagian "Berita". Urutan & "skor awal" hanya tebakan heuristik bot; nilai sendiri.
+1. Baca SEMUA berita di bagian "Berita". Urutan & "skor awal" adalah tebakan dari data like FP anime; jadikan titik awal, lalu nilai isinya sendiri.
 2. Pilih 5-10 berita yang paling layak diposting hari ini. Gabungkan berita yang membahas cerita yang sama dan pakai sumber dengan info paling lengkap.
 3. Untuk tiap pilihan, tulis:
    - Skor 1-10 dan alasan satu kalimat kenapa berpotensi viral.

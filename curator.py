@@ -3,15 +3,16 @@
 Tujuannya memilih berita yang berpotensi viral untuk feed Instagram @Areaanime.id
 (audiens Indonesia, fans jejepangan). Ada dua lapis penilaian:
 
-1. Heuristik (selalu jalan, gratis): franchise besar, jenis kejadian (season baru,
-   adaptasi anime, tamat, kontroversi, dll), berapa banyak media yang memberitakan
-   topik yang sama pada run ini, dan apakah topiknya sedang trending di X.
+1. Heuristik (selalu jalan, gratis): bobot kata di skor_model.json yang dipelajari dari like
+   ribuan postingan FP anime Indonesia (lihat latih_skor.py), ditambah bonus kecil untuk
+   franchise besar, kaitan dengan Indonesia, liputan lintas media, dan trending X.
 2. LLM: menilai ulang kandidat seperti editor konten, membuat saran judul feed dengan gaya
    Areaanime, dan menandai trending X terkait anime yang belum ada beritanya.
    Pakai Claude kalau ANTHROPIC_API_KEY ada, kalau tidak (atau gagal) pakai Gemini
    (GEMINI_API_KEY, cadangan GEMINI_API_KEY_2). Kalau keduanya tidak tersedia, otomatis kembali ke heuristik.
 """
 import json
+import math
 import os
 import re
 import time
@@ -145,7 +146,8 @@ INDONESIA = [
 ROUTINE = re.compile(r"(?<![a-z])(episode|ep\.|episodio|épisode)\s*\d+|第\s*\d+\s*話|#\d+|"
                      r"(?<![a-z])(preview|discussion|recap)(?![a-z])")
 
-# (bobot, label, kata kunci). Diambil bobot tertinggi yang cocok + bonus kecil untuk sinyal tambahan.
+# (kekhususan, label, kata kunci) untuk mengenali jenis kejadian. Angkanya hanya menentukan label mana
+# yang dipakai kalau beberapa cocok; potensi viralnya sendiri dihitung dari skor_model.json.
 EVENT_SIGNALS = [
     (3.5, "pengumuman adaptasi anime", ["アニメ化", "anime adaptation", "gets tv anime", "gets anime", "adaptasi anime", "tendrá anime"]),
     (3.0, "kabar duka", ["逝去", "死去", "訃報", "passed away", "dies at", "meninggal", "fallece"]),
@@ -171,11 +173,47 @@ PENALTIES = [
     "週間アルバム", "週間シングル", "merch", "figure", "sale", "diskon", "giveaway",
 ]
 
-BUZZ_SOURCES = {"Yaraon!", "Otakomu", "Hachima Kiko"}
+# Sumber berita umum: tanpa kata ini, beritanya (cuaca, politik, artis umum) bukan untuk akun anime.
+GENERAL_SOURCES = {"Yahoo! Japan News", "Yahoo! Japan Entame"}
+OTAKU = re.compile(r"アニメ|漫画|マンガ|まんが|声優|コスプレ|コミケ|オタク|推し活|ゲーム|ラノベ|特撮|ジャンプ|アニソン|"
+                   r"vtuber|cosplay|anime|manga")
+
+MODEL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skor_model.json")
+# data_score() berita asli dari sumber bot: nilai tengah -> skor 3, 6% teratas -> skor 7.
+TYPICAL, STRONG = 0.06, 0.57
+_CJK = r"\u3005\u3040-\u30ff\u3400-\u9fff"
 
 
 def _norm(text):
     return unicodedata.normalize("NFKC", text or "").lower()
+
+
+def tokens(text):
+    """Kata dan pasangan kata untuk huruf latin, potongan 1-3 huruf untuk teks Jepang."""
+    text = _norm(text)
+    words = re.findall(rf"[^\W\d_{_CJK}]{{2,}}", text)
+    found = {*words, *(f"{a} {b}" for a, b in zip(words, words[1:]))}
+    for run in re.findall(rf"[{_CJK}]+", text):
+        found.update(run[i:i + n] for n in (1, 2, 3) for i in range(len(run) - n + 1))
+    return found
+
+
+@lru_cache(maxsize=1)
+def _model():
+    with open(MODEL_FILE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def data_score(text, model=None):
+    """Seberapa mirip teks ini dengan berita yang ramai di FP anime, dan apakah layak untuk akun anime."""
+    model, found = model or _model(), tokens(text)
+
+    def linear(part):
+        weights = [part[t] for t in found if t in part]
+        return sum(weights) / math.sqrt(len(weights) or 1)
+
+    # "layak" hanya menyaring merch/berita umum; berita yang sudah jelas layak tidak mendapat nilai lebih.
+    return linear(model["ramai"]) + min(linear(model["layak"]), 0.3)
 
 
 @lru_cache(maxsize=1024)
@@ -256,41 +294,43 @@ def x_matches(item, trends):
 def heuristic_score(item, coverage, x_hits=()):
     """Skor 0-10 + alasan yang bisa dibaca manusia."""
     title = _norm(item["title"])
-    text = _norm(item["title"] + " " + item.get("summary", ""))
-    score, reasons = 0.0, []
+    source_text = item["title"] + " " + item.get("summary", "")[:300]
+    text = _norm(source_text)
+    score = 3 + 4 * (data_score(source_text) - TYPICAL) / (STRONG - TYPICAL)
+    reasons = [("pola judulnya sangat mirip" if score >= 7 else "pola judulnya cukup mirip" if score >= 5
+                else "pola judulnya kurang mirip") + " berita yang ramai di FP anime"]
 
     franchises = _franchises(item["title"])
     if franchises:
-        score += 3.5
+        score += 1.5
         reasons.append(f"franchise besar ({', '.join(franchises)})")
 
     hits = _events(text)
     if hits:
-        score += hits[0][0] + 0.5 * min(len(hits) - 1, 2)
         reasons.append(", ".join(label for _, label in hits[:3]))
 
+    # shortcut: bonus liputan & trending X belum bisa diuji (data FP tidak merekamnya), jadi sengaja kecil;
+    # setel ulang setelah hasil posting Areaanime dicatat.
     n_sources = max((coverage.get(k, 1) for k in topic_keys(item)), default=1)
     if n_sources > 1:
-        score += min(1.5 * (n_sources - 1), 4.5)
+        score += min(0.5 * (n_sources - 1), 1.5)
         reasons.append(f"diliput {n_sources} media")
 
     if x_hits:
         top = x_hits[0]
-        score += 3 if top["rank"] <= 10 else 2
+        score += 1.5 if top["rank"] <= 10 else 1
         reasons.append(f"trending di X {top['region']} (#{top['rank']} {top['term']})")
     if any(_has(text, k) for k in INDONESIA):
-        score += 2
-        reasons.append("nyambung ke Indonesia")
-    if item["source"] in BUZZ_SOURCES:
         score += 1
-        reasons.append("sedang dibahas di blog matome")
-    if item.get("img"):
-        score += 0.5
-    if any(_has(text, p) for p in PENALTIES):
+        reasons.append("nyambung ke Indonesia")
+    if item["source"] in GENERAL_SOURCES and not franchises and not OTAKU.search(text):
         score -= 3
+        reasons.append("berita umum, bukan jejepangan")
+    if any(_has(text, p) for p in PENALTIES):
+        score -= 2
         reasons.append("cenderung promo/merch")
     if ROUTINE.search(title) and not (hits and hits[0][1] in ("tamat / hiatus", "kabar duka")):
-        score -= 4
+        score -= 3
         reasons.append("artikel rutin per episode")
 
     return round(max(0.0, min(score, 10.0)), 1), "; ".join(reasons), n_sources
@@ -322,27 +362,59 @@ Yang paling sering ramai di Areaanime justru bukan berita resmi Jepang, tapi cer
 - Kabar duka/nostalgia dari dunia anime versi Indonesia, mis. meninggalnya pengisi suara Dorami/Dekisugi di Doraemon versi dubbing Indonesia.
 Cerita seperti ini layak skor 8-10 walau karyanya bukan pengumuman besar. Untuk drama/kontroversi, judul feed melaporkan keributannya dan reaksi orang, JANGAN mengulang ajakan kekerasan, hinaan, atau info yang bisa dipakai untuk menyerang orang/kelompok.
 
-## Apa lagi yang biasanya viral untuk audiens ini
-- Franchise yang dikenal luas di Indonesia (One Piece, Jujutsu Kaisen, Frieren, Kimetsu, Solo Leveling, Blue Lock, dll), atau karya yang sedang naik daun musim ini.
-- Kabar besar: adaptasi anime baru dari manga/LN populer, season lanjutan, movie, trailer/visual baru dari judul besar, tanggal tayang, live-action.
-- Momen emosional: tamat, hiatus, comeback setelah bertahun-tahun, kabar duka kreator/seiyuu, graduation VTuber besar.
-- Drama dan kontroversi industri, rekor penjualan/box office, kolaborasi tak terduga antar-IP terkenal.
-- Fakta unik/lucu yang bikin fans ingin share atau debat di kolom komentar.
-- Apa pun yang berhubungan dengan Indonesia (tayang/rilis/event di Indonesia, kreator Indonesia, hololive ID) dapat nilai lebih.
+## Jenis berita dan hasil nyatanya
+Diukur dari 2.400 postingan berita FP anime Indonesia (2024-2026). "Like" = dibanding berita biasa di akun yang sama; "ramai" = peluang dapat 4x lipat atau lebih.
+
+| Jenis | Like | Ramai |
+|---|---|---|
+| Kisah/tingkah orang nyata yang lucu, aneh, haru: fans, cosplayer, kreator kecil, orang biasa | 2,0x | 27% |
+| Nyambung ke Indonesia | 1,5x | 26% |
+| Meninggal, sakit, tragedi | 1,5x | 22% |
+| Kehidupan seiyuu, idol, aktor, VTuber, mangaka (nikah, penampilan, tingkah) | 1,3x | 19% |
+| Fakta atau kejadian unik di Jepang yang bisa dikaitkan dengan anime | 1,4x | 17% |
+| Drama, skandal, kasus hukum, AI, pembajakan | 1,3x | 14% |
+| Rekor, rating, penghargaan; pernyataan author/sutradara | 1,1x | 8% |
+| Kabar game; kolaborasi merek/produk | 0,9-1,0x | 7-9% |
+| Tamat, hiatus | 0,9x | 6% |
+| Trailer, visual, cast, tanggal tayang | 0,7x | 7-8% |
+| Season lanjutan, adaptasi anime baru | 0,6-0,7x | 5-6% |
+
+Artinya pengumuman resmi biasanya SEPI, walau terasa penting. Beri 7+ hanya kalau judulnya raksasa di Indonesia (One Piece, Attack on Titan, Kimetsu, Frieren, karya Makoto Shinkai) atau premisnya sendiri bikin orang berkomentar.
+
+Contoh yang ramai:
+- Figur Zoro hilang, ternyata dipakai ibunya buat ngusir nyamuk (99x)
+- Anime "A Witch in Mongolia" berlatar zaman keemasan Islam segera tayang (62x; premisnya tak biasa dan dekat dengan audiens)
+- McDonald's Jepang pakai Yoasobi, Ado, dan Suisei sekaligus di iklan (57x)
+- Ilustrator dituduh pakai AI, lalu buka booth dan menggambar langsung di Anime Expo (45x)
+- Wanita selamat dari gempa, tewas karena disuruh kembali mengamankan uang toko (32x)
+- Ilustrator Dr. Stone: pembaca bajakan bukan musuh, tapi calon penonton (21x)
+- The Apothecary Diaries umumkan season 3 sekaligus movie (16x)
+
+Contoh yang sepi, padahal terlihat penting:
+- Sekuel "Wandering Witch: The Journey of Elaina" diumumkan (0,3x)
+- "The Dangers in My Heart" dapat season 3 (0,35x)
+- Visual baru "Blue Lock" season 3 (0,4x)
+- "Marriagetoxin" umumkan tanggal tayang (0,4x)
+- Seiyuu Maaya Uchida dan Kaito Ishikawa menikah (0,3x; kabar nikah tanpa sudut unik)
+- One Punch Man kolaborasi dengan game Blood Strike (0,1x)
+
+Tanya diri sendiri: apakah orang yang tidak mengikuti karyanya tetap ingin berkomentar atau menandai temannya? Kalau tidak, skornya 5 atau kurang.
 
 ## Yang biasanya TIDAK viral
 Merch/figure/diskon/campaign, artikel rutin per episode (preview, sinopsis, "Episode N" sudah tayang, thread diskusi episode), event kecil seiyuu, ranking mingguan, daftar rilis bulanan, judul niche yang tidak dikenal di luar Jepang, berita umum Jepang yang tidak berkaitan dengan budaya otaku, berita game Barat (kecuali sangat besar), siaran pers iklan.
 
 ## Sinyal tambahan
+- `skor_data` tiap kandidat (0-10; di file digest disebut "skor awal") = tebakan model statistik dari like ribuan postingan FP anime. Model ini tidak paham isi berita, tapi lebih sering benar daripada kesan pertama. Jadikan titik awal; naikkan atau turunkan kalau isi beritanya memberi alasan jelas.
 - `coverage` tiap kandidat = jumlah media berbeda yang memberitakan topik yang sama di pengambilan ini. Coverage tinggi berarti topik sedang ramai.
 - `x_trends` = topik trending X (Twitter) di Jepang/Indonesia saat ini; `rank` kecil = lebih ramai. `x_trend` tiap kandidat = trend yang sudah cocok secara otomatis, tapi cocokkan juga sendiri lintas bahasa/ejaan (mis. "Uchuu Senkan Yamato" = "宇宙戦艦ヤマト", "Demon Slayer" = "鬼滅の刃"). Kandidat yang topiknya sedang trending di X layak dapat +1 sampai +2.
 - Kandidat dari Reddit r/anime adalah berita yang sedang dibahas komunitas internasional.
 
 ## Skor (1-10)
-- 9-10: hampir pasti meledak (contoh: tanggal tamat One Piece, trailer season baru Jujutsu Kaisen, pengisi suara Doraemon versi Indonesia meninggal, drama Comifuro yang ramai di X).
+Pakai seluruh rentang. Dari 20 berita acak, wajarnya hanya 1-3 yang dapat 7 ke atas.
+- 9-10: hampir pasti meledak (contoh: tanggal tamat One Piece, pengisi suara Doraemon versi Indonesia meninggal, drama Comifuro yang ramai di X).
 - 7-8: kuat, layak diposting hari ini.
-- 5-6: lumayan tapi segmentasinya sempit.
-- 1-4: tidak cocok."""
+- 5-6: lumayan, seperti kebanyakan pengumuman dari judul terkenal.
+- 1-4: tidak cocok, atau pengumuman dari judul yang tidak banyak dikenal."""
 
 _JSON_RULES = """Kembalikan di `picks` HANYA kandidat dengan skor 6 ke atas. Kalau beberapa kandidat membahas cerita yang sama, kembalikan satu saja (sumber dengan info paling lengkap). Lewati juga cerita yang sudah ada di daftar "topik yang sudah diposting".
 
@@ -519,6 +591,11 @@ def _gemini(payload):
             key += 1  # key utama gagal/penuh: ulangi model yang sama dengan key cadangan
             print(f"    [Areaanime] Beralih ke Gemini key {key + 1}")
             continue
+        if key and status in (400, 401, 403):  # key cadangan ditolak: kembali ke key utama, lanjut ke model berikutnya
+            del keys[key]
+            key = 0
+            attempt += 1
+            continue
         # 404 = nama model sudah tidak ada; lanjut ke model cadangan
         if status not in (404, 429, 500, 502, 503, 504, "ConnectionError", "ConnectTimeout", "ReadTimeout"):
             return None
@@ -548,6 +625,7 @@ def llm_rank(candidates, recent_topics, trends):
                 "summary": c.get("summary", "")[:300],
                 "bocoran_belum_resmi": bool((c.get("site") or {}).get("leak")),
                 "coverage": c["_coverage"],
+                "skor_data": c["_score"],
                 "x_trend": [t["term"] for t in c["_x"]],
             }
             for i, c in enumerate(candidates)

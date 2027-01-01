@@ -13,6 +13,7 @@ from sources import parse_rss
 
 NO_LLM = {"ANTHROPIC_API_KEY": "", "GEMINI_API_KEY": "", "GEMINI_API_KEY_2": ""}
 ONE_GEMINI_KEY = {"ANTHROPIC_API_KEY": "", "GEMINI_API_KEY": "key", "GEMINI_API_KEY_2": ""}
+STRONG_STORY = "Cosplayer goes viral after fans mistake her for the real character"  # lolos MIN_SCORE di mode heuristik
 
 
 def item(title, source="Test", **extra):
@@ -40,8 +41,26 @@ class HeuristicTests(unittest.TestCase):
     def test_routine_episode_article_ranks_below_real_announcement(self):
         routine = self.score(item("The Apothecary Diaries Season 3 Episode 5 Preview"))
         announced = self.score(item("The Apothecary Diaries Season 3 Announced"))
+        self.assertLess(routine, announced)
         self.assertLess(routine, curator.MIN_SCORE)
-        self.assertGreaterEqual(announced, curator.MIN_SCORE)
+
+    def test_people_stories_beat_routine_announcements_in_every_language(self):
+        pairs = [
+            ("人気声優が結婚を発表、ファン騒然", "TVアニメ『無名の作品』第2弾キービジュアル公開、2027年1月放送開始"),
+            ("Cosplayer goes viral after fans mistake her for the real character",
+             "Unknown Title TV Anime Reveals New Key Visual, January 2027 Premiere"),
+            ("Cosplayer Jepang viral karena dikira karakter asli", "Anime Judul Baru ungkap visual terbaru, tayang Januari 2027"),
+        ]
+        for story, routine in pairs:
+            self.assertGreater(self.score(item(story)), self.score(item(routine)) + 2, story)
+
+    def test_general_news_needs_an_otaku_angle(self):
+        general, otaku = "人気俳優が結婚を発表、ファン騒然", "人気声優が結婚を発表、ファン騒然"
+        self.assertLess(self.score(item(general, source="Yahoo! Japan Entame")), self.score(item(general)))
+        self.assertEqual(self.score(item(otaku, source="Yahoo! Japan Entame")), self.score(item(otaku)))
+
+    def test_unknown_words_are_neutral(self):
+        self.assertEqual(curator.data_score("zzqx wvvk"), 0)
 
     def test_x_trend_matches_title_or_franchise_hashtag(self):
         trends = [trend("宇宙戦艦ヤマト", 7), trend("#呪術廻戦", 3), trend("SAO", 1), trend("OK", 2)]
@@ -73,7 +92,7 @@ class SelectTests(unittest.TestCase):
         self.assertEqual(watch, [])
 
     def test_all_invalid_picks_fall_back_but_empty_selection_is_respected(self):
-        news = item("Frieren season 3 announced")
+        news = item(STRONG_STORY)
         with patch.object(curator, "_claude", side_effect=[{"picks": [None]}, {"picks": []}]), \
                 patch.object(curator, "_gemini", return_value=None):
             picks, _ = curator.select([news], [news], [])
@@ -81,7 +100,7 @@ class SelectTests(unittest.TestCase):
             self.assertEqual(curator.select([news], [news], []), ([], []))
 
     def test_overflow_remains_eligible_for_next_run(self):
-        news = [item("Frieren season 3 announced"), item("Jujutsu Kaisen season 3 announced")]
+        news = [item(STRONG_STORY), item("『鬼滅の刃』煉獄役の声優・日野聡、事務所退所")]
         with patch.object(curator, "MAX_PER_RUN", 1), patch.object(curator, "llm_rank", return_value=(None, None)):
             picks, _ = curator.select(news, news, [])
             self.assertEqual(len(picks), 1)
@@ -94,7 +113,7 @@ class SelectTests(unittest.TestCase):
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
 
     def test_heuristic_mode_skips_stale_rss_and_reports_x_trend(self):
-        fresh = item("Jujutsu Kaisen season 3 announced")
+        fresh = item("『呪術廻戦』虎杖役の声優・榎木淳弥が結婚を発表")
         stale = item("One Piece anime adaptation sequel announced",
                      published=datetime.now(timezone.utc) - timedelta(days=3))
         with patch.dict(curator.os.environ, NO_LLM):
@@ -142,7 +161,7 @@ class SelectTests(unittest.TestCase):
         failed = requests.Response()
         failed.status_code = 400
         failed._content, failed._content_consumed = b"", True
-        candidates = [item("Jujutsu Kaisen season 3 announced")]
+        candidates = [item(STRONG_STORY)]
         with patch.dict(curator.os.environ, ONE_GEMINI_KEY), \
                 patch.object(curator.requests, "post", return_value=failed) as post:
             picks, _ = curator.select(candidates, candidates, [])
@@ -162,6 +181,25 @@ class SelectTests(unittest.TestCase):
             picks, _ = curator.select(candidates, candidates, [])
         self.assertEqual([c.kwargs["headers"]["x-goog-api-key"] for c in post.call_args_list], ["key", "key-2"])
         self.assertEqual(post.call_args_list[0].args[0], post.call_args_list[1].args[0])
+        self.assertEqual(picks[0][1]["mode"], "gemini")
+
+    def test_rejected_backup_key_still_reaches_fallback_model(self):
+        def failed(status):
+            response = requests.Response()
+            response.status_code = status
+            response._content, response._content_consumed = b"", True
+            return response
+        candidates = [item("Frieren season 3 announced")]
+        data = {"picks": [{"id": 0, "score": 9, "reason": "r", "topic_key": "frieren-s3", "tag": "FRIEREN",
+                           "headline": "h", "x_trend": ""}], "x_watch": []}
+        env = dict(ONE_GEMINI_KEY, GEMINI_API_KEY_2="key-2")
+        with patch.dict(curator.os.environ, env), patch.object(curator.time, "sleep"), \
+                patch.object(curator.requests, "post",
+                             side_effect=[failed(429), failed(403), failed(429), gemini_response(data)]) as post:
+            picks, _ = curator.select(candidates, candidates, [])
+        self.assertEqual([c.kwargs["headers"]["x-goog-api-key"] for c in post.call_args_list],
+                         ["key", "key-2", "key", "key"])
+        self.assertIn(curator.GEMINI_FALLBACK, post.call_args_list[-1].args[0])
         self.assertEqual(picks[0][1]["mode"], "gemini")
 
 
